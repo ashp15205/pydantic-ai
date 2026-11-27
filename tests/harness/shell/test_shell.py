@@ -34,6 +34,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -2503,6 +2504,224 @@ class TestShellSecretEnv:
         run_ts = await toolset.for_run(_ctx(shell_dir))
         assert isinstance(run_ts, ShellToolset)
         assert run_ts._resolve_env() == {'TMP_TOKEN': _SECRET}  # pyright: ignore[reportPrivateUsage]
+
+    async def test_callable_secret_env_per_run_and_async(self, tmp_path: Path) -> None:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('run_command', {'command': _read_env_var('TMP_TOKEN')})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        def make_secret(ctx: RunContext[str]) -> dict[str, str]:
+            return {'TMP_TOKEN': f'tok-{ctx.deps}'}
+
+        async def make_async_secret(ctx: RunContext[str]) -> dict[str, str] | None:
+            await anyio.sleep(0)
+            if ctx.deps == 'none':
+                return None
+            return {'TMP_TOKEN': f'async-{ctx.deps}'}
+
+        for secret_fn in (make_secret, make_async_secret):
+            seen: list[str] = []
+
+            def run_respond(messages: list[ModelMessage], info: AgentInfo, seen: list[str] = seen) -> ModelResponse:
+                if len(messages) > 1:
+                    part = messages[-1].parts[0]
+                    assert isinstance(part, ToolReturnPart) and isinstance(part.content, str)
+                    seen.append(part.content)
+                return respond(messages, info)
+
+            agent = Agent[str](
+                FunctionModel(run_respond),
+                deps_type=str,
+                capabilities=[Shell(secret_env=secret_fn), LocalWorkspace(tmp_path)],
+            )
+            await agent.run('first', deps='alpha')
+            await agent.run('second', deps='beta')
+            assert seen == ['[stdout]\n[REDACTED:TMP_TOKEN]\n', '[stdout]\n[REDACTED:TMP_TOKEN]\n']
+
+        none_seen: list[str] = []
+
+        def none_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                part = messages[-1].parts[0]
+                assert isinstance(part, ToolReturnPart) and isinstance(part.content, str)
+                none_seen.append(part.content)
+            return respond(messages, info)
+
+        agent_none = Agent[str](
+            FunctionModel(none_respond),
+            deps_type=str,
+            capabilities=[Shell(secret_env=make_async_secret), LocalWorkspace(tmp_path)],
+        )
+        await agent_none.run('none', deps='none')
+        assert none_seen == ['[stdout]\nABSENT\n']
+
+    async def test_concurrent_runs_isolate_per_run_secret_env(self, tmp_path: Path) -> None:
+        cmd = (
+            f'{sys.executable} -c '
+            "\"import os, time; time.sleep(0.05); tok = os.environ['TMP_TOKEN']; "
+            'print(tok, tok[::-1])"'
+        )
+        results: dict[str, str] = {}
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('run_command', {'command': cmd})])
+            part = messages[-1].parts[0]
+            assert isinstance(part, ToolReturnPart) and isinstance(part.content, str)
+            return ModelResponse(parts=[TextPart(part.content)])
+
+        agent = Agent[str](
+            FunctionModel(respond),
+            deps_type=str,
+            capabilities=[Shell(secret_env=lambda ctx: {'TMP_TOKEN': f'secret-{ctx.deps}'}), LocalWorkspace(tmp_path)],
+        )
+
+        async def run_one(dep: str) -> None:
+            result = await agent.run('go', deps=dep)
+            results[dep] = result.output
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_one, 'user-a')
+            tg.start_soon(run_one, 'user-b')
+
+        assert results['user-a'] == '[stdout]\n[REDACTED:TMP_TOKEN] a-resu-terces\n'
+        assert results['user-b'] == '[stdout]\n[REDACTED:TMP_TOKEN] b-resu-terces\n'
+
+    async def test_callable_secret_env_resolved_once_per_run_and_supports_persist_cwd(self, tmp_path: Path) -> None:
+        calls = 0
+
+        def get_secrets(ctx: RunContext[str]) -> dict[str, str]:
+            nonlocal calls
+            calls += 1
+            return {'TMP_TOKEN': f'tok-{ctx.deps}-{calls}'}
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('run_command', {'command': _read_env_var('TMP_TOKEN')})])
+            if len(messages) == 3:
+                return ModelResponse(parts=[ToolCallPart('run_command', {'command': _read_env_var('TMP_TOKEN')})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent[str](
+            FunctionModel(respond),
+            deps_type=str,
+            capabilities=[Shell(secret_env=get_secrets, persist_cwd=True), LocalWorkspace(tmp_path)],
+        )
+        await agent.run('run1', deps='x')
+        assert calls == 1
+        await agent.run('run2', deps='x')
+        assert calls == 2
+
+    async def test_concurrent_first_tool_calls_coalesce_secret_resolution(self, tmp_path: Path) -> None:
+        calls = 0
+
+        async def get_secrets(ctx: RunContext[None]) -> dict[str, str]:
+            nonlocal calls
+            calls += 1
+            await anyio.sleep(0.05)
+            return {'TMP_TOKEN': f'single-flight-{calls}'}
+
+        toolset = Shell(secret_env=get_secrets).get_toolset()
+        ctx = replace(_ctx(tmp_path), run_id='shared-run')
+        tools = await toolset.get_tools(ctx)
+        outputs: list[str] = []
+
+        async def invoke() -> None:
+            res = await toolset.call_tool(
+                'run_command', {'command': _read_env_var('TMP_TOKEN')}, ctx, tools['run_command']
+            )
+            assert isinstance(res, str)
+            outputs.append(res)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(invoke)
+            tg.start_soon(invoke)
+
+        assert calls == 1
+        assert outputs == ['[stdout]\n[REDACTED:TMP_TOKEN]\n', '[stdout]\n[REDACTED:TMP_TOKEN]\n']
+
+    async def test_overlapping_runs_retain_secrets_until_cleared(self, shell_dir: Path) -> None:
+        calls = 0
+
+        def get_secrets(ctx: RunContext[None]) -> dict[str, str]:
+            nonlocal calls
+            calls += 1
+            return {'TMP_TOKEN': f'tok-{ctx.run_id}-{calls}'}
+
+        toolset = Shell(secret_env=get_secrets).get_toolset()
+        contexts = [replace(_ctx(shell_dir), run_id=f'run-{i}') for i in range(270)]
+        first = [await toolset._resolve_secrets(ctx) for ctx in contexts]  # pyright: ignore[reportPrivateUsage]
+        assert calls == 270
+        # Earlier active runs must still hit the cache even past 256 concurrent runs.
+        assert await toolset._resolve_secrets(contexts[0]) is first[0]  # pyright: ignore[reportPrivateUsage]
+        assert calls == 270
+
+        toolset.clear_run_secrets('run-0')
+        assert await toolset._resolve_secrets(contexts[0]) is not first[0]  # pyright: ignore[reportPrivateUsage]
+        assert calls == 271
+
+    async def test_callable_secret_env_without_run_id_and_cross_run_background_masking(self, shell_dir: Path) -> None:
+        # Directly calling without `run_id` resolves without caching.
+        toolset = Shell(secret_env=lambda _ctx: {'TMP_TOKEN': _SECRET}).get_toolset()
+        out = await _call_shell_tool(toolset, shell_dir, 'run_command', command=_read_env_var('TMP_TOKEN'))
+        assert out == '[stdout]\n[REDACTED:TMP_TOKEN]\n'
+
+        # A background job started in run A keeps its masks when checked/stopped in run B with no/different/same secrets.
+        def make_run_secrets(ctx: RunContext[Any]) -> dict[str, str] | None:
+            if ctx.deps == 'run-a':
+                return {'TMP_TOKEN': 'run-a-secret-token'}
+            if ctx.deps == 'run-c':
+                return {'TMP_TOKEN': 'run-a-secret-token', 'OTHER': 'other-secret'}
+            return None
+
+        bg_toolset = Shell(secret_env=make_run_secrets).get_toolset()
+        ctx_a = replace(_ctx(shell_dir), deps='run-a', run_id='bg-run-a')
+        tools_a = await bg_toolset.get_tools(ctx_a)
+        started = await bg_toolset.call_tool(
+            'start_command',
+            {'command': f'{_read_env_var("TMP_TOKEN")}; sleep 0.2'},
+            ctx_a,
+            tools_a['start_command'],
+        )
+        assert isinstance(started, str)
+        cmd_id = _parse_command_id(started)
+
+        ctx_b = replace(_ctx(shell_dir), deps='run-b', run_id='bg-run-b')
+        tools_b = await bg_toolset.get_tools(ctx_b)
+        with anyio.fail_after(5):
+            while True:
+                checked = await bg_toolset.call_tool(
+                    'check_command', {'command_id': cmd_id}, ctx_b, tools_b['check_command']
+                )
+                assert isinstance(checked, str)
+                assert 'run-a-secret-token' not in checked
+                if '[REDACTED:TMP_TOKEN]' in checked:
+                    break
+                await anyio.sleep(0.05)
+
+        # Polling with overlapping/duplicate secret mappings also merges cleanly.
+        ctx_c = replace(_ctx(shell_dir), deps='run-c', run_id='bg-run-c')
+        tools_c = await bg_toolset.get_tools(ctx_c)
+        checked_c = await bg_toolset.call_tool('check_command', {'command_id': cmd_id}, ctx_c, tools_c['check_command'])
+        assert isinstance(checked_c, str)
+        assert '[REDACTED:TMP_TOKEN]' in checked_c
+
+        stopped = await bg_toolset.call_tool('stop_command', {'command_id': cmd_id}, ctx_b, tools_b['stop_command'])
+        assert isinstance(stopped, str)
+        assert '[REDACTED:TMP_TOKEN]' in stopped
+        assert 'run-a-secret-token' not in stopped
+
+        # Merging with empty secondary also preserves primary cleanly.
+        started_empty = await bg_toolset.call_tool(
+            'start_command', {'command': 'echo ok'}, ctx_b, tools_b['start_command']
+        )
+        assert isinstance(started_empty, str)
+        empty_id = _parse_command_id(started_empty)
+        stopped_empty = await bg_toolset.call_tool(
+            'stop_command', {'command_id': empty_id}, ctx_c, tools_c['stop_command']
+        )
+        assert isinstance(stopped_empty, str)
 
 
 async def test_background_tools_push_run_command_output(tmp_path: Path) -> None:
